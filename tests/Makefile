@@ -1,10 +1,16 @@
 CFLAGS ?= -O2
 
 .PHONY: test clean
-test: build/session_history_test build/session_journal_test build/vita_plugin_test
+test: build/session_history_test build/session_journal_test build/vita_plugin_test build/activity_stats_test
 	./build/session_history_test
 	./build/session_journal_test
 	./build/vita_plugin_test
+	./build/activity_stats_test
+
+build/activity_stats_test: activity_stats_test.c ../src/activity_stats.c ../src/activity_stats.h ../src/session_history.h
+	mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c99 -Wall -Wextra -Werror -pedantic \
+	    -I../src $(LDFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 build/session_history_test: session_history_test.c ../src/session_history.c ../src/session_history.h
 	mkdir -p build
@@ -27,4 +33,4 @@ build/vita_plugin_test: vita_plugin_test.c vita_stubs.h build/vita_plugin.o ../s
 	    -I../src $(LDFLAGS) -o $@ $(filter %.c %.o,$^) $(LDLIBS)
 
 clean:
-	rm -f build/session_history_test build/session_journal_test build/vita_plugin.o build/vita_plugin_test
+	rm -f build/session_history_test build/session_journal_test build/vita_plugin.o build/vita_plugin_test build/activity_stats_test
