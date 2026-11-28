@@ -12,7 +12,8 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-add_executable(btp_viewer main.c journal_view.c ../src/session_journal.c)
+add_executable(btp_viewer main.c calendar.c journal_view.c
+  ../src/activity_stats.c ../src/session_journal.c)
 target_include_directories(btp_viewer PRIVATE ../src)
 target_compile_options(btp_viewer PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(btp_viewer PRIVATE vita2d ScePgf_stub SceGxm_stub

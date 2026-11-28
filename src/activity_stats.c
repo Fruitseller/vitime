@@ -29,25 +29,41 @@ static void update_totals(btp_activity_totals *totals, uint64_t start,
     totals->has_play = true;
 }
 
+bool btp_activity_clip(btp_activity_range range, const btp_play_interval *interval,
+    btp_play_interval *clipped)
+{
+    uint64_t from = range.from_unix_us, to = range.to_unix_us;
+    if (from >= to ||
+        interval->duration_us > UINT64_MAX - interval->start_unix_us)
+        return false;
+
+    uint64_t start = interval->start_unix_us;
+    uint64_t end = start + interval->duration_us;
+    if (start >= to || (start == end ? start < from : end <= from)) return false;
+    bool launch = start >= from && interval->started_by_launch;
+    if (start < from) start = from;
+    if (end > to) end = to;
+    *clipped = *interval;
+    clipped->start_unix_us = start;
+    clipped->duration_us = end - start;
+    clipped->started_by_launch = launch;
+    return true;
+}
+
 bool btp_activity_stats_add(btp_activity_stats *stats,
     const btp_play_interval *interval)
 {
     if (!stats || !interval || !interval->title_id[0] ||
         !memchr(interval->title_id, '\0', sizeof(interval->title_id)) ||
-        interval->duration_us > UINT64_MAX - interval->start_unix_us)
+        interval->duration_us > UINT64_MAX - interval->start_unix_us ||
+        stats->range.from_unix_us > stats->range.to_unix_us)
         return false;
 
-    uint64_t from = stats->range.from_unix_us;
-    uint64_t to = stats->range.to_unix_us;
-    if (from > to) return false;
-    if (from == to) return true;
-
-    uint64_t start = interval->start_unix_us;
-    uint64_t end = start + interval->duration_us;
-    if (start >= to || (start == end ? start < from : end <= from)) return true;
-    bool launch = start >= from && interval->started_by_launch;
-    if (start < from) start = from;
-    if (end > to) end = to;
+    btp_play_interval clipped;
+    if (!btp_activity_clip(stats->range, interval, &clipped)) return true;
+    uint64_t start = clipped.start_unix_us;
+    uint64_t end = start + clipped.duration_us;
+    bool launch = clipped.started_by_launch;
 
     /* No title can exceed the corresponding total across all titles. */
     if (end - start > UINT64_MAX - stats->totals.playtime_us ||

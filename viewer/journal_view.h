@@ -3,16 +3,16 @@
 
 #include <stdio.h>
 
-#include "session_history.h"
+#include "calendar.h"
 
 #define BTP_VIEW_RECENT 4
 #define BTP_VIEW_JOURNAL_PATH "ux0:/data/TrackPlug/sessions.bin"
 
 typedef struct {
     char title_id[BTP_TITLE_ID_CAPACITY];
-    uint64_t playtime_us, launches, intervals, first_us, last_us;
+    uint64_t intervals;
     btp_play_interval recent[BTP_VIEW_RECENT];
-} btp_view_title;
+} btp_view_history;
 
 typedef enum {
     BTP_VIEW_READY,
@@ -21,20 +21,26 @@ typedef enum {
     BTP_VIEW_SHORT_TAIL,
     BTP_VIEW_BAD_RECORD,
     BTP_VIEW_NEW_VERSION,
-    BTP_VIEW_NO_MEMORY
+    BTP_VIEW_STATS_ERROR
 } btp_view_status;
 
 typedef struct {
-    btp_view_title *titles;
-    size_t count;
-    uint64_t records;
+    btp_activity_stats stats;
+    btp_view_history *histories;
+    struct {
+        uint64_t playtime_us;
+        bool has_play;
+    } buckets[BTP_CALENDAR_BUCKETS];
+    uint64_t records; /* Intervals overlapping the selected period. */
     btp_view_status status;
 } btp_journal_view;
 
-/* Initialize with {0}. Scan a binary stream from its current position, replacing
- * the old view with the valid prefix. The caller owns the stream. */
-void btp_view_read(btp_journal_view *view, FILE *journal);
+/* Initialize with {0}. Scan from the stream's current position, replacing
+ * the view with the selected period's data from the valid prefix. Pass a
+ * period from btp_calendar_period. The caller owns the stream. */
+void btp_view_read_period(btp_journal_view *view, FILE *journal, const btp_period *period);
 void btp_view_clear(btp_journal_view *view);
-void btp_view_sort(btp_journal_view *view, bool by_launches);
+/* Returns a view-owned pointer, valid until the view is cleared or reloaded. */
+const btp_view_history *btp_view_title_history(const btp_journal_view *view, const char *id);
 
 #endif

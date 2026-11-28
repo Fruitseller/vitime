@@ -36,6 +36,13 @@ typedef struct {
     size_t capacity;
 } btp_activity_stats;
 
+/* Intersect a completed interval with [from, to). A launch outside the
+ * range is cleared. A point belongs to the range containing its start.
+ * Return false without writing if there is no overlap or the end overflows.
+ * The output may alias the input. Both pointers must be non-null. */
+bool btp_activity_clip(btp_activity_range range, const btp_play_interval *interval,
+    btp_play_interval *clipped);
+
 /*
  * Add one completed play interval, in any order. Clip playtime and first/last
  * timestamps to [from, to). Last played is the clipped end, not end minus
