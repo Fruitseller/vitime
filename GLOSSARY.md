@@ -12,3 +12,6 @@ An uninterrupted span of playtime for a title, starting at launch or resume and 
 
 **Session history**:
 The play intervals for a title, including when they occurred. A lifetime playtime total alone is not session history.
+
+**Session journal**:
+A sequence of records for completed play intervals, in the order they were recorded.

@@ -30,7 +30,7 @@ As it's currently not possible for me to extract icons from inside Adrenaline, g
 
 Please let me know if you see any bugs, it would be extremely helpful.
 
-## Developing the session history model
+## Developing session history
 
 Run `make -C tests test` with a host C99 compiler. No Vita SDK is needed.
 
@@ -42,9 +42,13 @@ launch or a resume, so a resume does not count as another launch.
 To calculate calendar totals, a consumer can split each interval at its chosen
 local calendar boundaries and sum the overlap with each day, week, month, or
 year. Use `[start, start + duration)` so adjacent periods never count the same
-time twice. The model does not choose a time zone or store intervals. The Vita
-plugin and app do not call it yet, so existing records and device behavior are
-unchanged.
+time twice. The model does not choose a time zone or store intervals.
+
+[`src/session_journal.h`](src/session_journal.h) encodes completed intervals
+into versioned records. See the [journal format](docs/session-journal.md) for
+how to read a sequence of records and handle incomplete or damaged entries.
+The codec does not open or write files. The Vita plugin and app do not call
+these modules yet, so existing records and device behavior are unchanged.
 
 # Credits
 - Special thanks to **teakhanirons**, [dots-tb](https://github.com/dots-tb), [cuevavirus](https://github.com/cuevavirus/) and Team CBPS for helping me make this plugin and not losing their minds because of my questions. Without their help I wouldn't even know where to start.
