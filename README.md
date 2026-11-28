@@ -29,6 +29,23 @@ I would advise you to set up your bubbles in a way that their title ID's will be
 As it's currently not possible for me to extract icons from inside Adrenaline, games launched directly from Adrenaline won't have any icons if there is no corresponding bubble for the said game. I also don't think it would be efficient even if I knew how to do it.
 
 Please let me know if you see any bugs, it would be extremely helpful.
+
+## Developing the session history model
+
+Run `make -C tests test` with a host C99 compiler. No Vita SDK is needed.
+
+[`src/session_history.h`](src/session_history.h) describes the portable model. It
+returns completed play intervals with a title ID, a Unix start timestamp, and
+elapsed playtime in microseconds. An interval marks whether it began with a
+launch or a resume, so a resume does not count as another launch.
+
+To calculate calendar totals, a consumer can split each interval at its chosen
+local calendar boundaries and sum the overlap with each day, week, month, or
+year. Use `[start, start + duration)` so adjacent periods never count the same
+time twice. The model does not choose a time zone or store intervals. The Vita
+plugin and app do not call it yet, so existing records and device behavior are
+unchanged.
+
 # Credits
 - Special thanks to **teakhanirons**, [dots-tb](https://github.com/dots-tb), [cuevavirus](https://github.com/cuevavirus/) and Team CBPS for helping me make this plugin and not losing their minds because of my questions. Without their help I wouldn't even know where to start.
 - [Rinnegatamante](https://github.com/Rinnegatamante) for [LPP-Vita](https://github.com/Rinnegatamante/lpp-vita) and making the idea of TrackPlug in the first place.
