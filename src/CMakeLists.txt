@@ -21,6 +21,8 @@ link_directories(
 
 add_executable(${PROJECT_NAME}
 	main.c
+	session_history.c
+	session_journal.c
 )
 
 target_link_libraries(${PROJECT_NAME}
@@ -28,6 +30,7 @@ target_link_libraries(${PROJECT_NAME}
   SceIofilemgrForDriver_stub
   SceSysclibForDriver_stub
   SceThreadmgrForDriver_stub
+  SceRtcForDriver_stub
   taihenForKernel_stub
   SceDebugForDriver_stub
   SceSysrootForKernel_stub

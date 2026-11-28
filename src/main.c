@@ -1,243 +1,313 @@
 #include <stdio.h>
+#include <string.h>
 #include <taihen.h>
+#include <psp2/rtc.h>
 #include <psp2kern/kernel/sysmem.h>
 #include <psp2kern/kernel/modulemgr.h>
+#include <psp2kern/kernel/threadmgr.h>
 #include <psp2kern/kernel/iofilemgr.h>
-#include <string.h>
 
-#define printf ksceDebugPrintf
-#define SECOND        1000000
+#include "session_journal.h"
 
-static tai_hook_ref_t event_handler_ref;
-static SceUID hooks[1];
+#define SECOND 1000000
+#define RTC_UNIX_EPOCH_US UINT64_C(62135596800000000)
+#define ROOT "ux0:/data/TrackPlug"
+#define JOURNAL_PATH ROOT "/sessions.bin"
+#define NATIVE_SLOTS 8
 
-//I don't know if its related but without this 2 line, adrenaline won't launch, as far as I'm aware.
-//Taken from Electry's PSVShell code.
-SceUID (*_ksceKernelGetProcessMainModule)(SceUID pid);
-int (*_ksceKernelGetModuleInfo)(SceUID pid, SceUID modid, SceKernelModuleInfo *info);
+/* The historical DolceSDK ships the driver stubs but no kernel RTC header. */
+extern int ksceRtcGetCurrentTick(SceRtcTick *tick);
+extern SceULong64 ksceRtcGetAccumulativeTime(void);
 
-// Boolean values
-static uint8_t playtime_loaded = 0;
-static uint8_t playtime_written = 0;
-static uint8_t pspemu = 0;
-static uint8_t isxmb = 0;
-// String values
-static char adrenaline_bin_path[128];
-static char playtime_bin_path[128];
-static char id[32];
-static char adrenaline_id[12] = "pleasePLEASE";
-// Timer values
-static uint64_t adrenaline_tick_start = 0;
-static uint64_t adrenaline_playtime_start = 0;
-static uint64_t playtime_start = 0;
-static uint64_t tick_start = 0;
-// PID for adrenaline
-static SceUID pid_of_adrenaline;
+/* Processmgr notifications used by the original hook. */
+enum { PROC_LAUNCH = 1, PROC_EXIT = 3, PROC_SUSPEND = 4, PROC_RESUME = 5 };
 
-// Taken from Adrenaline
 typedef struct {
-	int savestate_mode;
-	int num;
-	unsigned int sp;
-	unsigned int ra;
+    btp_session_history history;
+    bool dated;
+} tracked_title;
 
-	int pops_mode;
-	int draw_psp_screen_in_pops;
-	char title[128];
-	char titleid[12];
-	char filename[256];
+typedef struct {
+    SceUID pid;
+    tracked_title title;
+} native_process;
 
-	int psp_cmd;
-	int vita_cmd;
-	int psp_response;
-	int vita_response;
+static native_process native[NATIVE_SLOTS];
+static tracked_title psp_game;
+static SceUID adrenaline_pid;
+static bool adrenaline_foreground;
+static bool stopping;
+static SceUID state_lock, poll_thread = -1, event_hook;
+static tai_hook_ref_t event_handler_ref;
+
+/* Layout shared by Adrenaline; the original plugin polls this snapshot. */
+typedef struct {
+    int savestate_mode;
+    int num;
+    unsigned int sp;
+    unsigned int ra;
+    int pops_mode;
+    int draw_psp_screen_in_pops;
+    char title[128];
+    char titleid[12];
+    char filename[256];
+    int psp_cmd;
+    int vita_cmd;
+    int psp_response;
+    int vita_response;
 } SceAdrenaline;
 
-static void load_playtime(char *local_titleid) {
-    // To prevent loading twice.
-    if (playtime_loaded == 1) return;
-    playtime_loaded = 1;
-    playtime_written = 0;
-
-    snprintf(playtime_bin_path, 128, "ux0:/data/TrackPlug/Records/%s.bin", local_titleid);
-    tick_start = ksceKernelGetSystemTimeWide();
-    SceUID fd = ksceIoOpen(playtime_bin_path, SCE_O_RDONLY, 0777);
-    if (fd < 0) {
-        playtime_start = 0;
-        return;
+static bool valid_title_id(const char *id, size_t capacity)
+{
+    for (size_t i = 0; i < capacity; ++i) {
+        char c = id[i];
+        if (!c) return i != 0;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return false;
     }
-    ksceIoRead(fd, &playtime_start, sizeof(uint64_t));
-    ksceIoClose(fd);
+    return false;
 }
 
-static void write_playtime(char *local_titleid) {
-    // To prevent writing twice.
-    if (playtime_written == 1) return;
-    playtime_loaded = 0;
-    playtime_written = 1;
+static bool valid_record_at(SceUID fd, SceOff offset)
+{
+    uint8_t bytes[BTP_JOURNAL_RECORD_SIZE];
+    btp_play_interval interval;
+    return ksceIoLseek(fd, offset, SCE_SEEK_SET) == offset &&
+        ksceIoRead(fd, bytes, sizeof(bytes)) == sizeof(bytes) &&
+        btp_journal_decode(bytes, sizeof(bytes), &interval) == BTP_JOURNAL_OK;
+}
 
-    uint32_t playtime = playtime_start +
-                (ksceKernelGetSystemTimeWide() - tick_start) / SECOND;
+/* Serialized with the event state and the Adrenaline poller. Never truncate. */
+static void append_interval(const btp_play_interval *interval)
+{
+    uint8_t bytes[BTP_JOURNAL_RECORD_SIZE];
+    if (!btp_journal_encode(interval, bytes, sizeof(bytes))) return;
 
-    SceUID fd = ksceIoOpen(playtime_bin_path,
-            SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    SceUID fd = ksceIoOpen(JOURNAL_PATH, SCE_O_RDWR | SCE_O_CREAT | SCE_O_APPEND, 0666);
     if (fd < 0) return;
-
-    ksceIoWrite(fd, &playtime, sizeof(uint64_t));
+    SceOff end = ksceIoLseek(fd, 0, SCE_SEEK_END);
+    /* Check record alignment and both ends without scanning history in the hook. */
+    if (end >= 0 && end % BTP_JOURNAL_RECORD_SIZE == 0 &&
+        (end == 0 || (valid_record_at(fd, 0) &&
+         (end == BTP_JOURNAL_RECORD_SIZE || valid_record_at(fd, end - BTP_JOURNAL_RECORD_SIZE)))) &&
+        ksceIoLseek(fd, end, SCE_SEEK_SET) == end) {
+        size_t written = 0;
+        while (written < sizeof(bytes)) {
+            SceSSize count = ksceIoWrite(fd, bytes + written, sizeof(bytes) - written);
+            if (count <= 0 || (size_t)count > sizeof(bytes) - written) break;
+            written += (size_t)count;
+        }
+    }
     ksceIoClose(fd);
 }
 
-static void adrenaline_titlewriter(char *dummy_id,char *dummy_title){
-    //We don't want XMB's title to be written.
-    if (dummy_title[0] == 0 || !strncmp(dummy_title, "XMB", 3)) return;
+static void add_lifetime_playtime(const btp_play_interval *interval)
+{
     char path[128];
-    char pathfolder[128];
-    snprintf(path, 128, "ux0:/data/TrackPlug/Assets/%s/title.txt", dummy_id);
-    snprintf(pathfolder, 128, "ux0:/data/TrackPlug/Assets/%s/", dummy_id);
-    ksceIoMkdir(pathfolder,6);
-    SceUID fd = ksceIoOpen(path,
-        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+    snprintf(path, sizeof(path), ROOT "/Records/%s.bin", interval->title_id);
+    SceUID fd = ksceIoOpen(path, SCE_O_RDWR | SCE_O_CREAT, 0666);
     if (fd < 0) return;
-
-    ksceIoWrite(fd, dummy_title, strlen(dummy_title));
+    uint64_t total = 0;
+    SceSSize count = ksceIoRead(fd, &total, sizeof(total));
+    /* The Lua app reads the low four bytes; keep writing the eight-byte file. */
+    if ((count == 0 || count == 4 || count == sizeof(total)) &&
+        ksceIoLseek(fd, 0, SCE_SEEK_SET) == 0) {
+        uint64_t seconds = interval->duration_us / SECOND;
+        total += seconds;
+        ksceIoWrite(fd, &total, sizeof(total));
+    }
     ksceIoClose(fd);
 }
 
-static void adrenaline_loader(char *dummy_id) {
-    snprintf(adrenaline_bin_path, 128, "ux0:/data/TrackPlug/Records/%s.bin", dummy_id);
-    adrenaline_tick_start = ksceKernelGetSystemTimeWide();
-    SceUID fd = ksceIoOpen(adrenaline_bin_path, SCE_O_RDONLY, 0777);
-    if (fd < 0) {
-        adrenaline_playtime_start = 0;
+static void title_event(tracked_title *title, btp_session_event event,
+    const char *id, uint64_t monotonic_us)
+{
+    btp_session_time time = { .monotonic_us = monotonic_us };
+    btp_play_interval interval;
+    bool dated = false;
+    if (event == BTP_LAUNCH || event == BTP_RESUME) {
+        SceRtcTick tick;
+        if (ksceRtcGetCurrentTick(&tick) == 0 && tick.tick >= RTC_UNIX_EPOCH_US) {
+            time.unix_us = tick.tick - RTC_UNIX_EPOCH_US;
+            dated = true;
+        }
+    }
+
+    switch (btp_session_apply(&title->history, event, id, time, &interval)) {
+        case BTP_HISTORY_UPDATED:
+            title->dated = dated;
+            break;
+        case BTP_HISTORY_INTERVAL:
+            if (title->dated) append_interval(&interval);
+            title->dated = false;
+            add_lifetime_playtime(&interval);
+            break;
+        case BTP_HISTORY_INVALID:
+            /* Drop an unrepresentable interval rather than keeping a stale title. */
+            *title = (tracked_title){0};
+            break;
+        case BTP_HISTORY_IGNORED:
+            break;
+    }
+}
+
+static void save_psp_title(const char *id, const char *name)
+{
+    char path[128];
+    snprintf(path, sizeof(path), ROOT "/Assets/%s", id);
+    ksceIoMkdir(path, 6);
+    snprintf(path, sizeof(path), ROOT "/Assets/%s/title.txt", id);
+    SceUID fd = ksceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) return;
+    ksceIoWrite(fd, name, strlen(name));
+    ksceIoClose(fd);
+}
+
+static void check_adrenaline(void)
+{
+    SceAdrenaline snapshot;
+    if (ksceKernelMemcpyUserToKernelForPid(adrenaline_pid, &snapshot,
+            (uintptr_t)0x73CDE000, sizeof(snapshot)) < 0) return;
+
+    const char *current = psp_game.history.title_id;
+    uint64_t now = ksceRtcGetAccumulativeTime();
+    if (!snapshot.title[0] || !strncmp(snapshot.title, "XMB", 3)) {
+        if (*current) title_event(&psp_game, BTP_EXIT, current, now);
         return;
     }
-    ksceIoRead(fd, &adrenaline_playtime_start, sizeof(uint64_t));
-    ksceIoClose(fd);
+    if (!valid_title_id(snapshot.titleid, sizeof(snapshot.titleid))) return;
+
+    if (strcmp(current, snapshot.titleid) == 0) {
+        if (!psp_game.history.playing)
+            title_event(&psp_game, BTP_RESUME, current, now);
+    } else {
+        if (*current) title_event(&psp_game, BTP_EXIT, current, now);
+        title_event(&psp_game, BTP_LAUNCH, snapshot.titleid, now);
+        snapshot.title[sizeof(snapshot.title) - 1] = '\0';
+        save_psp_title(snapshot.titleid, snapshot.title);
+    }
 }
 
-static void adrenaline_writer(char *dummy_id) {
-    if (!strncmp(dummy_id,"pleasePLEASE",12)) return;
-    uint32_t playtime = adrenaline_playtime_start +
-        (ksceKernelGetSystemTimeWide() - adrenaline_tick_start) / SECOND;
-    
-    SceUID fd = ksceIoOpen(adrenaline_bin_path,
-        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
-    if (fd < 0) return;
-
-    ksceIoWrite(fd, &playtime, sizeof(uint64_t));
-    ksceIoClose(fd);
+static int adrenaline_checker(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (;;) {
+        if (ksceKernelLockMutex(state_lock, 1, NULL) == 0) {
+            bool stop = stopping;
+            if (!stop && adrenaline_foreground) check_adrenaline();
+            ksceKernelUnlockMutex(state_lock, 1);
+            if (stop) return 0;
+        }
+        ksceKernelDelayThread(SECOND);
+    }
 }
 
-// Load-Write handler for Adrenaline.
-static void check_adrenaline() {
-    // Memleketime can kurban.
-    SceAdrenaline Bartin;
-    // This memory location was taken from Electry's TrackPlugX code.
-    ksceKernelMemcpyUserToKernelForPid(pid_of_adrenaline, &Bartin, (void *)0x73CDE000, sizeof(Bartin));
-    char *local_title = (void*)&Bartin + 24;
-    char *local_id = (void*)&Bartin + 152;
+static void process_event(SceUID pid, btp_session_event event)
+{
+    if (pid == adrenaline_pid) {
+        if (event == BTP_RESUME) {
+            adrenaline_foreground = true;
+        } else if (event == BTP_SUSPEND || event == BTP_EXIT) {
+            adrenaline_foreground = false;
+            if (psp_game.history.title_id[0])
+                title_event(&psp_game, event, psp_game.history.title_id, ksceRtcGetAccumulativeTime());
+            if (event == BTP_EXIT) adrenaline_pid = 0;
+        }
+        return;
+    }
 
-    //If in the XMB, say its in the xmb and return.
-    if (local_title[0] == 0 || !strncmp(local_title, "XMB", 3)){
-        isxmb=1;
+    native_process *free_slot = NULL;
+    for (size_t i = 0; i < NATIVE_SLOTS; ++i) {
+        if (native[i].pid == pid) {
+            title_event(&native[i].title, event, native[i].title.history.title_id,
+                ksceRtcGetAccumulativeTime());
+            if (!native[i].title.history.title_id[0]) native[i].pid = 0;
+            return;
+        }
+        if (!native[i].pid && !free_slot) free_slot = &native[i];
     }
-    // If the game is changed, create its titlename, load the games time data and change the global variable to current game.
-    else if (strncmp(adrenaline_id, local_id, 9)){
-        isxmb=0;
-        adrenaline_titlewriter(local_id,local_title);
-        adrenaline_writer(adrenaline_id);
-        adrenaline_loader(local_id);
-        snprintf(adrenaline_id,strlen(local_id),local_id);
+    if (event != BTP_LAUNCH) return;
+
+    char id[BTP_TITLE_ID_CAPACITY] = {0};
+    if (ksceKernelGetProcessTitleId(pid, id, sizeof(id)) < 0 ||
+        !valid_title_id(id, sizeof(id)) || !strncmp(id, "main", 4) ||
+        !strncmp(id, "NPXS", 4)) return;
+    if (strcmp(id, "PSPEMUCFW") == 0) {
+        if (!adrenaline_pid) {
+            adrenaline_pid = pid;
+            adrenaline_foreground = true;
+        }
+    } else if (free_slot) {
+        free_slot->pid = pid;
+        free_slot->title = (tracked_title){0};
+        title_event(&free_slot->title, event, id, ksceRtcGetAccumulativeTime());
     }
-    return;
 }
 
-// This thread is to detect if adrenaline is running once in every second.
-static int adrenaline_checker(SceSize args, void *argp) {
-    while (1) {
-        if(pspemu){
-            check_adrenaline(); 
-            ksceKernelDelayThread(SECOND);
-        } else ksceKernelDelayThread(SECOND);
+static int event_handler(int pid, int ev, int a3, int a4, int *a5, int a6)
+{
+    btp_session_event event;
+    switch (ev) {
+        case PROC_LAUNCH: event = BTP_LAUNCH; break;
+        case PROC_RESUME: event = BTP_RESUME; break;
+        case PROC_SUSPEND: event = BTP_SUSPEND; break;
+        case PROC_EXIT: event = BTP_EXIT; break;
+        default: goto forward;
     }
-    return ksceKernelExitDeleteThread(0);
-}
-
-// This handles the events of every app.
-int event_handler(int pid, int ev, int a3, int a4, int *a5, int a6) {
-    ksceKernelGetProcessTitleId(pid, id, sizeof(id));
-    //If Adrenaline is launched, start the adrenaline checker.
-    if (!strncmp(id, "PSPEMUCFW", 9)){
-        pid_of_adrenaline = pid;
-        pspemu = 1;
+    if (pid > 0 && ksceKernelLockMutex(state_lock, 1, NULL) == 0) {
+        if (!stopping) process_event(pid, event);
+        ksceKernelUnlockMutex(state_lock, 1);
     }
-    // If its a system app, ignore and go on your own way.
-    else if (!strncmp(id, "main", 4)||!strncmp(id, "NPXS", 4)) {
-        //pspemu = 0;
-        return TAI_CONTINUE(int, event_handler_ref, pid, ev, a3, a4, a5, a6);
-    }
-    switch(ev){
-        case 1: // Startup
-        //We dont need to load game time at adrenaline launch.
-            if (!pspemu)
-                load_playtime(id);
-        break;
-
-        case 5: // Resume
-            if (pspemu)
-                adrenaline_loader(adrenaline_id);
-            else
-                load_playtime(id);
-        break;
-        case 3: // Exit
-            if (pspemu){
-                //Write games playtime and reset the variable. If Adrenaline was in XMB, no need
-                //to write it again as it will be handled by the thread.
-                if (!isxmb) write_playtime(adrenaline_id);
-                snprintf(adrenaline_id,12,"pleasePLEAS");
-                pspemu = 0;
-            } else
-                write_playtime(id);
-        break;
-
-        case 4: // Suspend
-            if (pspemu){
-                // Same story with the Exit.
-                if (!isxmb) write_playtime(adrenaline_id);
-                pspemu = 0;
-            } else
-                write_playtime(id);
-        break;
-    }
+forward:
     return TAI_CONTINUE(int, event_handler_ref, pid, ev, a3, a4, a5, a6);
 }
 
-void _start() __attribute__((weak, alias("module_start")));
-int module_start(SceSize args, void *argp) {
-    ksceIoMkdir("ux0:/data/TrackPlug",6);
-    ksceIoMkdir("ux0:/data/TrackPlug/Assets",6);
-    ksceIoMkdir("ux0:/data/TrackPlug/Records",6);
-    hooks[0] = taiHookFunctionImportForKernel(KERNEL_PID,
-            &event_handler_ref,
-            "SceProcessmgr",
-            TAI_ANY_LIBRARY,
-            0x414CC813, // ksceKernelInvokeProcEventHandler
-            event_handler);
+int module_start(SceSize args, void *argp);
 
-    SceUID adrenaline_checker_id = ksceKernelCreateThread(
-        "AdrenalineChecker",
-        adrenaline_checker,
-        0x10000100,
-        0x1000, // 4 KiB allocated, as said by cuevavirus.
-        0, 0, NULL);
-    
-    if (adrenaline_checker_id >= 0)
-        ksceKernelStartThread(adrenaline_checker_id, 0, NULL);
+int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
+int module_start(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    ksceIoMkdir(ROOT, 6);
+    ksceIoMkdir(ROOT "/Assets", 6);
+    ksceIoMkdir(ROOT "/Records", 6);
+    state_lock = ksceKernelCreateMutex("BetterTrackPlugState", 0, 0, NULL);
+    if (state_lock < 0) return SCE_KERNEL_START_FAILED;
+
+    event_hook = taiHookFunctionImportForKernel(KERNEL_PID, &event_handler_ref,
+        "SceProcessmgr", TAI_ANY_LIBRARY, 0x414CC813, event_handler);
+    if (event_hook < 0) {
+        ksceKernelDeleteMutex(state_lock);
+        return SCE_KERNEL_START_FAILED;
+    }
+    poll_thread = ksceKernelCreateThread("AdrenalineChecker", adrenaline_checker,
+        0x10000100, 0x1000, 0, 0, NULL);
+    if (poll_thread >= 0 && ksceKernelStartThread(poll_thread, 0, NULL) < 0) {
+        ksceKernelDeleteThread(poll_thread);
+        poll_thread = -1;
+    }
 
     return SCE_KERNEL_START_SUCCESS;
 }
 
-int module_stop(SceSize args, void *argp) {
-    taiHookReleaseForKernel(hooks[0], event_handler_ref);
+int module_stop(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    if (event_hook >= 0 && taiHookReleaseForKernel(event_hook, event_handler_ref) < 0)
+        return SCE_KERNEL_STOP_FAIL;
+    event_hook = -1;
+    if (ksceKernelLockMutex(state_lock, 1, NULL) < 0) return SCE_KERNEL_STOP_FAIL;
+    stopping = true;
+    ksceKernelUnlockMutex(state_lock, 1);
+    if (poll_thread >= 0) {
+        if (ksceKernelWaitThreadEnd(poll_thread, NULL, NULL) < 0) return SCE_KERNEL_STOP_FAIL;
+        ksceKernelDeleteThread(poll_thread);
+        poll_thread = -1;
+    }
+    ksceKernelDeleteMutex(state_lock);
     return SCE_KERNEL_STOP_SUCCESS;
 }

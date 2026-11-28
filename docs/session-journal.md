@@ -31,3 +31,24 @@ decode. A partial final V1 record is reported as truncated, so callers can keep
 the complete records before it. Do not scan forward after corruption or assume
 an unsupported version is the same size as V1. An unrecognized version is
 reported as unsupported before validating the rest of that record.
+
+## Vita writer
+
+The plugin writes `ux0:/data/TrackPlug/sessions.bin`. It takes the UTC start
+timestamp from the Vita RTC at launch or resume and measures duration with
+the kernel's accumulated system-time counter. If the start timestamp is
+unavailable, it updates lifetime playtime without adding an undated record.
+The plugin needs to observe a native title's launch to track that process.
+
+For Adrenaline, the existing one-second poll observes game changes and returns
+to the XMB. The first observation of a game starts its interval. After a
+resume, the next matching observation resumes the game. These times are poll
+times, not exact PSP event times. The Adrenaline shell itself is not a title
+in the journal.
+
+The writer never truncates the journal. Before appending to an existing file,
+it checks the size alignment and decodes the first and last records. This is a
+bounded check, not a scan of the interior. If a write leaves a partial record,
+later appends stop rather than writing beyond it. Back up the file before
+attempting recovery. To resume logging without modifying the damaged file,
+move it out of the journal path while the plugin is inactive.

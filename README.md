@@ -3,8 +3,7 @@
 A plugin that keeps track of how long you played your games, and an app to show you the values.
 
 # How is this "Better"?
-- As it's rewritten as a kernel plugin, the files that record the playtime won't ever get corrupted.
-- It only writes to file when you close/launch or suspend/resume the games so it doesn't murder your memory card, unlike the old one.
+- The kernel plugin saves playtime when a play interval ends, rather than writing on a timer.
 - Complete support for Adrenaline and Adrenaline Bubbles.
 - You can add apps/games you selected to a blacklist (located at ux0:/data/TrackPlug/blacklist.txt)
 - The app works at 60FPS instead of 30FPS.
@@ -47,8 +46,10 @@ time twice. The model does not choose a time zone or store intervals.
 [`src/session_journal.h`](src/session_journal.h) encodes completed intervals
 into versioned records. See the [journal format](docs/session-journal.md) for
 how to read a sequence of records and handle incomplete or damaged entries.
-The codec does not open or write files. The Vita plugin and app do not call
-these modules yet, so existing records and device behavior are unchanged.
+The Vita plugin appends completed, dated intervals to
+`ux0:/data/TrackPlug/sessions.bin`. It still updates `Records/*.bin` for the
+Lua app, which does not yet read session history. Existing totals are not
+backfilled into the journal.
 
 # Credits
 - Special thanks to **teakhanirons**, [dots-tb](https://github.com/dots-tb), [cuevavirus](https://github.com/cuevavirus/) and Team CBPS for helping me make this plugin and not losing their minds because of my questions. Without their help I wouldn't even know where to start.
