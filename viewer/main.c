@@ -1,4 +1,5 @@
 #include "journal_view.h"
+#include "legacy_view.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -24,10 +25,12 @@ enum {
     WIDTH = 960, HEIGHT = 544, LEFT = 36, RIGHT = 924,
     TAB_Y = 61, TAB_STEP = 94, BUTTON_H = 38, FOOT_Y = 486,
     ROW_TOP = 221, ROW_HEIGHT = 43, ROWS = 5, SPLIT = 520,
-    GRID_X = 536, GRID_Y = 216, GRID_H = 38
+    GRID_X = 536, GRID_Y = 216, GRID_H = 38,
+    LEGACY_TAB = BTP_PERIOD_COUNT, TAB_COUNT = LEGACY_TAB + 1,
+    PREV_X = 604, NEXT_X = 704, TODAY_X = 804, PERIOD_BUTTON_W = 96
 };
 
-static const char *const period_labels[] = {"All", "Day", "Week", "Month", "Year"};
+static const char *const tab_labels[TAB_COUNT] = {"All", "Day", "Week", "Month", "Year", "Legacy"};
 static const char *const months[] = {
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
 };
@@ -43,11 +46,12 @@ static const struct {
 
 typedef struct {
     btp_journal_view journal;
+    btp_legacy_view lifetime;
     btp_period period;
     btp_period_kind kind;
     uint32_t day;
     size_t selected, rank, cell;
-    bool detail, calendar_focus;
+    bool detail, calendar_focus, legacy, legacy_by_id;
 } viewer;
 
 static vita2d_pgf *font;
@@ -74,15 +78,18 @@ static void display_id(char *out, const char *id)
     *out = '\0';
 }
 
-static void duration(char out[32], uint64_t us)
+static void duration_seconds(char out[32], uint64_t s)
 {
-    uint64_t s = us / US_PER_SEC;
-    if (us && !s)
-        snprintf(out, 32, "<1s");
-    else if (s < 3600)
+    if (s < 3600)
         snprintf(out, 32, "%" PRIu64 "m %02" PRIu64 "s", s / 60, s % 60);
     else
         snprintf(out, 32, "%" PRIu64 "h %02" PRIu64 "m", s / 3600, s / 60 % 60);
+}
+
+static void duration(char out[32], uint64_t us)
+{
+    if (us && us < US_PER_SEC) strcpy(out, "<1s");
+    else duration_seconds(out, us / US_PER_SEC);
 }
 
 static void timestamp(char out[32], uint64_t us)
@@ -110,11 +117,12 @@ static bool today(uint32_t *day)
 
 static void sort_titles(viewer *app)
 {
-    btp_activity_stats_sort(&app->journal.stats, ranks[app->rank].rank);
+    if (app->legacy) btp_legacy_sort(&app->lifetime, app->legacy_by_id);
+    else btp_activity_stats_sort(&app->journal.stats, ranks[app->rank].rank);
     app->selected = 0;
 }
 
-static void reload(viewer *app)
+static void reload_journal(viewer *app)
 {
     app->period = btp_calendar_period(app->day, app->kind);
     FILE *journal = fopen(BTP_VIEW_JOURNAL_PATH, "rb");
@@ -125,6 +133,17 @@ static void reload(viewer *app)
         int error = errno;
         btp_view_clear(&app->journal);
         app->journal.status = error == ENOENT ? BTP_VIEW_MISSING : BTP_VIEW_IO_ERROR;
+    }
+}
+
+static void reload(viewer *app)
+{
+    if (app->legacy) {
+        btp_view_clear(&app->journal);
+        btp_legacy_read(&app->lifetime, BTP_VIEW_RECORDS_PATH);
+    } else {
+        btp_legacy_view_clear(&app->lifetime);
+        reload_journal(app);
     }
     sort_titles(app);
     app->cell = 0;
@@ -150,6 +169,49 @@ static void button(int x, int y, int width, const char *label, bool active)
 {
     vita2d_draw_rectangle(x, y, width, BUTTON_H, active ? SELECTED : PANEL);
     text(x + 10, y + 25, active ? ACCENT : INK, 0.90f, "%s", label);
+}
+
+static size_t title_count(const viewer *app)
+{
+    return app->legacy ? app->lifetime.count : app->journal.stats.title_count;
+}
+
+static void draw_row(int y, int right, bool selected)
+{
+    vita2d_draw_rectangle(LEFT, y, right - LEFT, ROW_HEIGHT - 3, selected ? SELECTED : PANEL);
+    if (selected) vita2d_draw_rectangle(LEFT, y, 4, ROW_HEIGHT - 3, ACCENT);
+}
+
+static void draw_legacy(const viewer *app)
+{
+    const btp_legacy_view *view = &app->lifetime;
+    text(LEFT, 129, INK, 1.12f, "Legacy lifetime playtime (undated)");
+    text(LEFT, 155, MUTED, 0.96f, "May include play already in the journal. Totals are shown separately.");
+    if (view->status == BTP_LEGACY_MISSING)
+        text(LEFT, 181, MUTED, 0.96f, "No legacy records folder found.");
+    else if (view->status != BTP_LEGACY_READY)
+        text(LEFT, 181, WARNING, 0.96f, "Could not finish reading legacy totals. Showing usable records only.");
+    else if (view->skipped)
+        text(LEFT, 181, WARNING, 0.96f, "Skipped %zu unreadable or malformed records.", view->skipped);
+
+    if (!view->count) {
+        text(LEFT, 246, INK, 1.0f, "No legacy totals to display.");
+        return;
+    }
+    text(LEFT + 12, 211, MUTED, 0.9f, "TITLE ID");
+    text(LEFT + 360, 211, ACCENT, 0.9f, "LIFETIME PLAYTIME");
+    size_t first = app->selected / ROWS * ROWS;
+    for (size_t i = first; i < view->count && i - first < ROWS; ++i) {
+        int y = ROW_TOP + (int)(i - first) * ROW_HEIGHT;
+        const btp_legacy_title *title = &view->titles[i];
+        char time[32];
+        duration_seconds(time, title->seconds);
+        draw_row(y, RIGHT, i == app->selected);
+        text(LEFT + 12, y + 26, INK, 0.89f, "%s", title->title_id);
+        text(LEFT + 360, y + 26, INK, 0.95f, "%s", time);
+    }
+    text(LEFT, 466, MUTED, 0.90f, "Title %zu of %zu   |   Up/Down to select",
+        app->selected + 1, view->count);
 }
 
 static void draw_summary(const viewer *app)
@@ -217,8 +279,7 @@ static void draw_list(const viewer *app)
         display_id(id, title->title_id);
         rank_value(value, &title->totals, rank);
         bool selected = i == app->selected && !app->calendar_focus;
-        vita2d_draw_rectangle(LEFT, y, right - LEFT, ROW_HEIGHT - 3, selected ? SELECTED : PANEL);
-        if (selected) vita2d_draw_rectangle(LEFT, y, 4, ROW_HEIGHT - 3, ACCENT);
+        draw_row(y, right, selected);
         text(LEFT + 12, y + 26, INK, 0.89f, "%s", id);
         text(LEFT + 286, y + 26, INK, 0.95f, "%s", value);
         if (show_launches) text(726, y + 26, INK, 0.95f, "%" PRIu64, title->totals.launches);
@@ -316,6 +377,16 @@ static void draw_detail(const viewer *app)
     }
 }
 
+static int active_tab(const viewer *app)
+{
+    return app->legacy ? LEGACY_TAB : (int)app->kind;
+}
+
+static bool uses_period_navigation(const viewer *app)
+{
+    return !app->legacy && app->kind != BTP_PERIOD_ALL;
+}
+
 static void draw(const viewer *app)
 {
     vita2d_start_drawing();
@@ -324,26 +395,31 @@ static void draw(const viewer *app)
     text(LEFT, 43, INK, 1.5f, "BetterTrackPlug Activity Log");
     if (!app->detail && !app->calendar_focus)
         text(590, 43, MUTED, 0.90f, "Left/Right or tap to change view");
-    for (int i = 0; i < BTP_PERIOD_COUNT; ++i)
-        button(LEFT + i * TAB_STEP, TAB_Y, TAB_STEP - 5, period_labels[i], app->kind == (btp_period_kind)i);
-    if (!app->detail && app->kind != BTP_PERIOD_ALL) {
-        button(590, TAB_Y, 96, "L  Prev", false);
-        button(690, TAB_Y, 96, "R  Next", false);
-        button(790, TAB_Y, 134, "O  Today", false);
+    for (int i = 0; i < TAB_COUNT; ++i)
+        button(LEFT + i * TAB_STEP, TAB_Y, TAB_STEP - 5, tab_labels[i], i == active_tab(app));
+    if (!app->detail && uses_period_navigation(app)) {
+        button(PREV_X, TAB_Y, PERIOD_BUTTON_W, "L  Prev", false);
+        button(NEXT_X, TAB_Y, PERIOD_BUTTON_W, "R  Next", false);
+        button(TODAY_X, TAB_Y, RIGHT - TODAY_X, "O  Today", false);
     }
-    draw_summary(app);
+    if (!app->legacy) draw_summary(app);
     if (app->detail) {
         draw_detail(app);
         button(LEFT, FOOT_Y, 130, "O  Back", false);
     } else {
-        draw_list(app);
-        if (app->period.bucket_count) draw_calendar(app);
+        if (app->legacy) draw_legacy(app);
+        else {
+            draw_list(app);
+            if (app->period.bucket_count) draw_calendar(app);
+        }
         char label[64];
-        snprintf(label, sizeof(label), "Square  Sort: %s", ranks[app->rank].label);
+        const char *sort_label = app->legacy ? (app->legacy_by_id ? "Title ID" : "Playtime") :
+            ranks[app->rank].label;
+        snprintf(label, sizeof(label), "Square  Sort: %s", sort_label);
         button(LEFT, FOOT_Y, 254, label, false);
-        if (app->journal.stats.title_count > ROWS) {
-            button(300, FOOT_Y, 106, app->kind == BTP_PERIOD_ALL ? "L  Page" : "Page <", false);
-            button(416, FOOT_Y, 106, app->kind == BTP_PERIOD_ALL ? "R  Page" : "Page >", false);
+        if (title_count(app) > ROWS) {
+            button(300, FOOT_Y, 106, uses_period_navigation(app) ? "Page <" : "L  Page", false);
+            button(416, FOOT_Y, 106, uses_period_navigation(app) ? "Page >" : "R  Page", false);
         }
     }
     button(750, FOOT_Y, 174, "Triangle  Reload", false);
@@ -351,10 +427,11 @@ static void draw(const viewer *app)
     vita2d_swap_buffers();
 }
 
-static void select_kind(viewer *app, btp_period_kind kind)
+static void select_tab(viewer *app, int tab)
 {
-    if (app->kind != kind) {
-        app->kind = kind;
+    if (active_tab(app) != tab) {
+        app->legacy = tab == LEGACY_TAB;
+        if (!app->legacy) app->kind = (btp_period_kind)tab;
         reload(app);
     }
 }
@@ -363,7 +440,7 @@ static void page_titles(viewer *app, bool next)
 {
     app->calendar_focus = false;
     size_t first = app->selected / ROWS * ROWS;
-    if (next && first + ROWS < app->journal.stats.title_count) app->selected = first + ROWS;
+    if (next && first + ROWS < title_count(app)) app->selected = first + ROWS;
     else if (!next && first >= ROWS) app->selected = first - ROWS;
 }
 
@@ -379,7 +456,7 @@ static void move_period(viewer *app, bool next)
 static void open_cell(viewer *app, size_t cell)
 {
     app->day = btp_calendar_day(app->period.buckets[cell]);
-    select_kind(app, app->kind == BTP_PERIOD_YEAR ? BTP_PERIOD_MONTH : BTP_PERIOD_DAY);
+    select_tab(app, app->kind == BTP_PERIOD_YEAR ? BTP_PERIOD_MONTH : BTP_PERIOD_DAY);
 }
 
 static void press(viewer *app, unsigned key)
@@ -389,16 +466,17 @@ static void press(viewer *app, unsigned key)
     } else if (app->detail) {
         if (key & SCE_CTRL_CIRCLE) app->detail = false;
     } else if (key & SCE_CTRL_CIRCLE) {
-        if (app->kind != BTP_PERIOD_ALL && today(&app->day)) reload(app);
+        if (uses_period_navigation(app) && today(&app->day)) reload(app);
     } else if (key & SCE_CTRL_SQUARE) {
-        app->rank = (app->rank + 1) % (sizeof(ranks) / sizeof(*ranks));
+        if (app->legacy) app->legacy_by_id = !app->legacy_by_id;
+        else app->rank = (app->rank + 1) % (sizeof(ranks) / sizeof(*ranks));
         app->calendar_focus = false;
         sort_titles(app);
     } else if (key & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)) {
         bool next = (key & SCE_CTRL_LTRIGGER) == 0;
-        if (app->kind == BTP_PERIOD_ALL) page_titles(app, next);
-        else move_period(app, next);
-    } else if ((key & SCE_CTRL_SELECT) && app->period.bucket_count) {
+        if (uses_period_navigation(app)) move_period(app, next);
+        else page_titles(app, next);
+    } else if ((key & SCE_CTRL_SELECT) && !app->legacy && app->period.bucket_count) {
         app->calendar_focus = !app->calendar_focus;
     } else if (app->calendar_focus) {
         int cell = (int)app->cell;
@@ -412,14 +490,14 @@ static void press(viewer *app, unsigned key)
         }
         if (cell >= 0 && (size_t)cell < app->period.bucket_count) app->cell = (size_t)cell;
     } else if (key & SCE_CTRL_LEFT) {
-        select_kind(app, (app->kind + BTP_PERIOD_COUNT - 1) % BTP_PERIOD_COUNT);
+        select_tab(app, (active_tab(app) + TAB_COUNT - 1) % TAB_COUNT);
     } else if (key & SCE_CTRL_RIGHT) {
-        select_kind(app, (app->kind + 1) % BTP_PERIOD_COUNT);
+        select_tab(app, (active_tab(app) + 1) % TAB_COUNT);
     } else if ((key & SCE_CTRL_UP) && app->selected > 0) {
         --app->selected;
-    } else if ((key & SCE_CTRL_DOWN) && app->selected + 1 < app->journal.stats.title_count) {
+    } else if ((key & SCE_CTRL_DOWN) && app->selected + 1 < title_count(app)) {
         ++app->selected;
-    } else if ((key & SCE_CTRL_CROSS) && app->journal.stats.title_count) {
+    } else if ((key & SCE_CTRL_CROSS) && !app->legacy && title_count(app)) {
         app->detail = true;
     }
 }
@@ -430,31 +508,32 @@ static void tap(viewer *app, int x, int y)
         if (x >= 750 && x < RIGHT) press(app, SCE_CTRL_TRIANGLE);
         else if (app->detail && x >= LEFT && x < LEFT + 130) press(app, SCE_CTRL_CIRCLE);
         else if (!app->detail && x >= LEFT && x < LEFT + 254) press(app, SCE_CTRL_SQUARE);
-        else if (!app->detail && app->journal.stats.title_count > ROWS) {
+        else if (!app->detail && title_count(app) > ROWS) {
             if (x >= 300 && x < 406) page_titles(app, false);
             else if (x >= 416 && x < 522) page_titles(app, true);
         }
     } else if (y >= TAB_Y && y < TAB_Y + BUTTON_H && x >= LEFT && x < RIGHT) {
         int tab = (x - LEFT) / TAB_STEP;
-        if (tab < BTP_PERIOD_COUNT && (x - LEFT) % TAB_STEP < TAB_STEP - 5) {
+        if (tab < TAB_COUNT && (x - LEFT) % TAB_STEP < TAB_STEP - 5) {
             if (app->detail) app->detail = false;
-            select_kind(app, (btp_period_kind)tab);
-        } else if (!app->detail && app->kind != BTP_PERIOD_ALL) {
-            if (x >= 590 && x < 686) move_period(app, false);
-            else if (x >= 690 && x < 786) move_period(app, true);
-            else if (x >= 790) press(app, SCE_CTRL_CIRCLE);
+            select_tab(app, tab);
+        } else if (!app->detail && uses_period_navigation(app)) {
+            if (x >= PREV_X && x < PREV_X + PERIOD_BUTTON_W) move_period(app, false);
+            else if (x >= NEXT_X && x < NEXT_X + PERIOD_BUTTON_W) move_period(app, true);
+            else if (x >= TODAY_X) press(app, SCE_CTRL_CIRCLE);
         }
     } else if (!app->detail) {
-        int list_right = app->period.bucket_count ? SPLIT : RIGHT;
+        size_t buckets = app->legacy ? 0 : app->period.bucket_count;
+        int list_right = buckets ? SPLIT : RIGHT;
         if (x >= LEFT && x < list_right && y >= ROW_TOP && y < ROW_TOP + ROWS * ROW_HEIGHT &&
             (y - ROW_TOP) % ROW_HEIGHT < ROW_HEIGHT - 3) {
             size_t i = app->selected / ROWS * ROWS + (size_t)(y - ROW_TOP) / ROW_HEIGHT;
-            if (i < app->journal.stats.title_count) {
+            if (i < title_count(app)) {
                 app->selected = i;
                 app->calendar_focus = false;
-                app->detail = true;
+                app->detail = !app->legacy;
             }
-        } else if (app->period.bucket_count && x >= GRID_X && x < RIGHT &&
+        } else if (buckets && x >= GRID_X && x < RIGHT &&
             y >= GRID_Y && y < GRID_Y + 6 * GRID_H) {
             int columns = grid_columns(app), width = (RIGHT - GRID_X) / columns;
             int col = (x - GRID_X) / width, row = (y - GRID_Y) / GRID_H;
@@ -509,6 +588,7 @@ int main(void)
     }
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_STOP);
     btp_view_clear(&app.journal);
+    btp_legacy_view_clear(&app.lifetime);
     vita2d_wait_rendering_done();
     vita2d_free_pgf(font);
     vita2d_fini();
